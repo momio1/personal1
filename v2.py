@@ -1,0 +1,444 @@
+import json
+import queue
+import re
+import socket
+import socketserver
+import threading
+import tkinter as tk
+from tkinter import messagebox, scrolledtext
+
+from zeroconf import IPVersion, ServiceInfo, Zeroconf
+
+POLL_SECONDS = 5.0
+BLACK, PANEL, GREEN = "#000000", "#0c140f", "#22e56b"
+WHITE, MUTED, FONT = "#ffffff", "#7d9487", "Segoe UI"
+
+
+def get_local_ip() -> str | None:
+    """IPv4 de la interfaz con salida a la red (no envía datos)."""
+    # La segunda dirección sirve en redes privadas sin ruta a Internet.
+    for target in ("8.8.8.8", "10.255.255.255"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect((target, 80))
+                ip = sock.getsockname()[0]
+            if not ip.startswith(("127.", "0.")):
+                return ip
+        except OSError:
+            continue
+    return None
+
+
+def is_https(cfg: dict) -> bool:
+    return "_https." in cfg["type"] or cfg["port"] == 443
+
+
+def public_port(cfg: dict) -> int:
+    """Puerto que usan los clientes: 80/443 si se quiere omitir."""
+    if cfg.get("hide_port"):
+        return 443 if is_https(cfg) else 80
+    return cfg["port"]
+
+
+def build_url(cfg: dict, host: str) -> str:
+    scheme = "https" if is_https(cfg) else "http"
+    default = 443 if is_https(cfg) else 80
+    number = public_port(cfg)
+    port = "" if number == default else f":{number}"
+    path = "/" + str(cfg["props"].get("path", "/")).strip().lstrip("/")
+    return f"{scheme}://{host.rstrip('.')}{port}{path}"
+
+
+def make_info(cfg: dict, ip: str, name: str | None = None) -> ServiceInfo:
+    return ServiceInfo(
+        type_=cfg["type"],
+        name=name or f"{cfg['name']}.{cfg['type']}",
+        addresses=[socket.inet_aton(ip)],
+        port=public_port(cfg),
+        properties=cfg["props"],
+        server=cfg["server"],
+    )
+
+
+def port_is_open(ip: str, port: int) -> bool:
+    try:
+        with socket.create_connection((ip, port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def pipe(source: socket.socket, dest: socket.socket) -> None:
+    try:
+        while data := source.recv(65536):
+            dest.sendall(data)
+        dest.shutdown(socket.SHUT_WR)
+    except OSError:
+        for sock in (source, dest):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+class ForwardHandler(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        try:
+            upstream = socket.create_connection(("127.0.0.1", self.server.target), timeout=5)
+        except OSError:
+            return
+        with upstream:
+            upstream.settimeout(None)
+            back = threading.Thread(target=pipe, args=(upstream, self.request), daemon=True)
+            back.start()
+            pipe(self.request, upstream)
+            back.join()
+
+
+class Forwarder(socketserver.ThreadingTCPServer):
+    """Recibe en ip:puerto y reenvía a 127.0.0.1:target (sirve para WebSockets)."""
+
+    daemon_threads = True
+
+    def __init__(self, ip: str, port: int, target: int) -> None:
+        super().__init__((ip, port), ForwardHandler)
+        self.target = target
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.shutdown()
+        self.server_close()
+
+
+class Advertiser(threading.Thread):
+    """Único hilo que usa Zeroconf. Habla con la interfaz mediante colas."""
+
+    def __init__(self, cfg: dict, events: queue.Queue) -> None:
+        super().__init__(daemon=True)
+        self.cfg = cfg
+        self.events = events
+        self.commands: queue.Queue = queue.Queue()
+        self.zc: Zeroconf | None = None
+        self.info: ServiceInfo | None = None
+        self.ip: str | None = None
+        self.forwarder: Forwarder | None = None
+
+    def log(self, msg: str) -> None:
+        self.events.put(("log", msg))
+
+    def _register(self, ip: str) -> None:
+        port = public_port(self.cfg)
+        if port != self.cfg["port"]:
+            try:
+                self.forwarder = Forwarder(ip, port, self.cfg["port"])
+            except OSError as exc:
+                raise OSError(f"No se pudo abrir el puerto {port}: {exc}") from exc
+        try:
+            self._start_zeroconf(ip)
+        except Exception:
+            self._stop_forwarder()
+            raise
+
+    def _stop_forwarder(self) -> None:
+        if self.forwarder:
+            self.forwarder.close()
+            self.forwarder = None
+
+    def _start_zeroconf(self, ip: str) -> None:
+        zc = Zeroconf(interfaces=[ip], ip_version=IPVersion.V4Only)
+        try:
+            info = make_info(self.cfg, ip)
+            zc.register_service(info, allow_name_change=True)
+        except Exception:
+            zc.close()
+            raise
+        self.zc, self.info, self.ip = zc, info, ip
+        self._announce()
+
+    def _announce(self) -> None:
+        mdns = build_url(self.cfg, self.cfg["server"])
+        direct = build_url(self.cfg, self.ip)
+        self.events.put(("urls", self.ip, mdns, direct))
+        self.log(f"Anunciando: {mdns}  |  por IP: {direct}")
+        host = "127.0.0.1" if self.forwarder else self.ip
+        if not port_is_open(host, self.cfg["port"]):
+            self.log(f"AVISO: nada responde en {host}:{self.cfg['port']}. "
+                     "Inicia tu servidor web (debe escuchar en 0.0.0.0).")
+
+    def _close(self) -> None:
+        self._stop_forwarder()
+        if not self.zc:
+            return
+        try:
+            self.zc.unregister_service(self.info)
+        except Exception as exc:
+            self.log(f"Aviso al desregistrar: {exc}")
+        finally:
+            self.zc.close()
+            self.zc = self.info = self.ip = None
+
+    def run(self) -> None:
+        try:
+            ip = get_local_ip()
+            if not ip:
+                raise OSError("No se detectó una red local.")
+            self._register(ip)
+            self.events.put(("running",))
+            while True:
+                try:
+                    command = self.commands.get(timeout=POLL_SECONDS)
+                except queue.Empty:
+                    self._check_ip()
+                    continue
+                if command is None:
+                    break
+                self._update(command)
+        except Exception as exc:
+            self.log(f"Error: {exc}")
+            self.events.put(("error", str(exc)))
+        finally:
+            self._close()
+            self.events.put(("stopped",))
+
+    def _check_ip(self) -> None:
+        ip = get_local_ip()
+        if not ip or ip == self.ip:
+            return
+        self.log(f"La IP cambió a {ip}; registrando de nuevo.")
+        try:
+            self._close()
+            self._register(ip)
+        except Exception as exc:
+            self.log(f"No se pudo registrar, se reintentará: {exc}")
+
+    def _update(self, cfg: dict) -> None:
+        if not self.zc:
+            self.cfg = cfg
+            return
+        old_cfg, ip = self.cfg, self.ip
+        try:
+            self._close()
+            self.cfg = cfg
+            self._register(ip)
+            self.log("Configuración actualizada.")
+        except Exception as exc:
+            self.log(f"Error al actualizar: {exc}")
+            self.cfg = old_cfg
+            try:
+                self._register(ip)
+            except Exception as retry_exc:
+                self.log(f"Se reintentará: {retry_exc}")
+                self.ip = None
+
+
+class App:
+    FIELDS = (
+        ("name", "Nombre del servicio:", "My App"),
+        ("type", "Tipo:", "_http._tcp.local."),
+        ("server", "Nombre del host:", "myapp"),
+        ("port", "Puerto de tu servidor:", "8096"),
+        ("props", "Propiedades (JSON):", '{"path": "/", "version": "1.0"}'),
+    )
+
+    def __init__(self, root: tk.Tk) -> None:
+        self.root = root
+        self.events: queue.Queue = queue.Queue()
+        self.worker: Advertiser | None = None
+        self.closing = False
+        root.title("Anunciador mDNS")
+        root.geometry("680x720")
+        root.minsize(620, 660)
+        self._build_ui()
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self._process_events()
+
+    def _card(self, title: str, expand: bool = False) -> tk.Frame:
+        """Ventana con borde blanco, tres puntos y sombra verde desplazada."""
+        shadow = tk.Frame(self.root, bg=GREEN)
+        shadow.pack(fill="both" if expand else "x", expand=expand, padx=16, pady=7)
+        card = tk.Frame(shadow, bg=PANEL, highlightthickness=2,
+                        highlightbackground=WHITE, highlightcolor=WHITE)
+        card.pack(fill="both", expand=True, padx=(0, 6), pady=(0, 6))
+        head = tk.Frame(card, bg=PANEL)
+        head.pack(fill="x", padx=10, pady=4)
+        for color in ("#ff5f57", "#febc2e", GREEN):
+            tk.Label(head, text="●", fg=color, bg=PANEL, font=(FONT, 11)).pack(side="left")
+        tk.Label(head, text=title, fg=WHITE, bg=PANEL,
+                 font=(FONT, 10, "bold")).pack(side="left", padx=10)
+        tk.Frame(card, bg=WHITE, height=2).pack(fill="x")
+        body = tk.Frame(card, bg=PANEL)
+        body.pack(fill="both", expand=True, padx=10, pady=8)
+        return body
+
+    def _button(self, parent, text: str, command, state: str = "normal") -> tk.Button:
+        button = tk.Button(
+            parent, text=text, command=command, state=state, cursor="hand2",
+            bg=GREEN, fg=BLACK, activebackground=WHITE, activeforeground=BLACK,
+            disabledforeground="#14532d", relief="flat", bd=0,
+            font=(FONT, 10, "bold"), padx=14, pady=4)
+        return button
+
+    def _entry(self, parent, var: tk.StringVar) -> tk.Entry:
+        return tk.Entry(
+            parent, textvariable=var, bg=BLACK, fg=WHITE, insertbackground=GREEN,
+            disabledbackground=PANEL, disabledforeground=MUTED,
+            readonlybackground=BLACK, relief="flat", font=(FONT, 10),
+            highlightthickness=2, highlightbackground="#3f5247", highlightcolor=GREEN)
+
+    def _label(self, parent, text: str = "", **options) -> tk.Label:
+        options = {"bg": PANEL, "fg": WHITE, "font": (FONT, 10), **options}
+        return tk.Label(parent, text=text, **options)
+
+    def _build_ui(self) -> None:
+        self.root.configure(bg=BLACK)
+        self._label(self.root, "Anunciador mDNS", bg=BLACK,
+                    font=(FONT, 22, "bold")).pack(anchor="w", padx=16, pady=(10, 0))
+
+        form = self._card("Configuración")
+        form.columnconfigure(1, weight=1)
+        self.vars, self.entries = {}, {}
+        for row, (key, label, default) in enumerate(self.FIELDS):
+            self._label(form, label).grid(row=row, column=0, sticky="w", pady=3)
+            self.vars[key] = tk.StringVar(value=default)
+            self.entries[key] = self._entry(form, self.vars[key])
+            self.entries[key].grid(row=row, column=1, sticky="ew", padx=8, pady=3, ipady=2,
+                                   columnspan=1 if key == "server" else 2)
+            if key == "server":
+                self._label(form, ".local", fg=GREEN, font=(FONT, 11, "bold")).grid(
+                    row=row, column=2, sticky="w")
+
+        self.hide_port = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            form, text="Entrar sin escribir el puerto (usa el 80)", variable=self.hide_port,
+            bg=PANEL, fg=WHITE, selectcolor=BLACK, activebackground=PANEL,
+            activeforeground=GREEN, font=(FONT, 10), highlightthickness=0,
+        ).grid(row=len(self.FIELDS), column=1, columnspan=2, sticky="w", padx=4)
+
+        links = self._card("Direcciones")
+        links.columnconfigure(1, weight=1)
+        self.ip_var = tk.StringVar(value=get_local_ip() or "sin red")
+        self.mdns_var, self.direct_var = tk.StringVar(), tk.StringVar()
+        self._label(links, "IP detectada:").grid(row=0, column=0, sticky="w")
+        self._label(links, textvariable=self.ip_var, fg=GREEN).grid(
+            row=0, column=1, sticky="w", padx=8)
+        for row, (label, var) in enumerate(
+            (("URL .local:", self.mdns_var), ("URL por IP:", self.direct_var)), start=1
+        ):
+            self._label(links, label).grid(row=row, column=0, sticky="w")
+            entry = self._entry(links, var)
+            entry.configure(state="readonly")
+            entry.grid(row=row, column=1, sticky="ew", padx=8, pady=3, ipady=2)
+            self._button(links, "Copiar", lambda v=var: self.copy(v)).grid(row=row, column=2)
+
+        bar = tk.Frame(self.root, bg=BLACK)
+        bar.pack(fill="x", padx=16, pady=6)
+        self.start_btn = self._button(bar, "Iniciar anuncio", self.start)
+        self.stop_btn = self._button(bar, "Detener", self.stop, "disabled")
+        self.update_btn = self._button(bar, "Actualizar", self.update, "disabled")
+        for button in (self.start_btn, self.stop_btn, self.update_btn):
+            button.pack(side="left", padx=(0, 8))
+        self.status_var = tk.StringVar(value="Estado: Detenido")
+        self._label(bar, textvariable=self.status_var, bg=BLACK, fg=GREEN,
+                    font=(FONT, 10, "bold")).pack(side="right")
+
+        log = self._card("Registro", expand=True)
+        self.log_box = scrolledtext.ScrolledText(
+            log, height=6, state="disabled", bg=BLACK, fg="#86efac",
+            relief="flat", font=("Consolas", 9))
+        self.log_box.pack(fill="both", expand=True)
+
+    def read_config(self) -> dict | None:
+        try:
+            values = {k: v.get().strip() for k, v in self.vars.items()}
+            if not all(values[k] for k in ("name", "type", "server", "port")):
+                raise ValueError("Nombre, tipo, host y puerto son obligatorios.")
+            values["type"] = values["type"].rstrip(".") + "."
+            host = values["server"].lower()
+            if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", host):
+                raise ValueError(
+                    "Nombre del host: solo letras sin acento, números y guiones, "
+                    "sin puntos ni espacios.")
+            values["server"] = f"{host}.local."
+            values["port"] = int(values["port"])
+            if not 1 <= values["port"] <= 65535:
+                raise ValueError("El puerto debe estar entre 1 y 65535.")
+            props = json.loads(values["props"] or "{}")
+            if not isinstance(props, dict):
+                raise ValueError("Las propiedades deben ser un objeto JSON.")
+            values["props"] = {str(k): str(v) for k, v in props.items()}
+            values["hide_port"] = self.hide_port.get()
+            return values
+        except ValueError as exc:
+            messagebox.showerror("Error de configuración", str(exc))
+            return None
+
+    def start(self) -> None:
+        cfg = self.read_config()
+        if not cfg:
+            return
+        self.start_btn.configure(state="disabled")
+        for key in ("name", "type"):
+            self.entries[key].configure(state="disabled")
+        self.status_var.set("Estado: Iniciando...")
+        self.worker = Advertiser(cfg, self.events)
+        self.worker.start()
+
+    def stop(self) -> None:
+        if self.worker:
+            self.worker.commands.put(None)
+        self.stop_btn.configure(state="disabled")
+        self.update_btn.configure(state="disabled")
+
+    def update(self) -> None:
+        cfg = self.read_config()
+        if cfg and self.worker:
+            self.worker.commands.put(cfg)
+
+    def copy(self, var: tk.StringVar) -> None:
+        if var.get():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(var.get())
+
+    def log(self, msg: str) -> None:
+        self.log_box.configure(state="normal")
+        self.log_box.insert("end", msg + "\n")
+        self.log_box.see("end")
+        self.log_box.configure(state="disabled")
+
+    def _process_events(self) -> None:
+        while not self.events.empty():
+            kind, *data = self.events.get()
+            if kind == "log":
+                self.log(data[0])
+            elif kind == "urls":
+                for var, value in zip((self.ip_var, self.mdns_var, self.direct_var), data):
+                    var.set(value)
+            elif kind == "running":
+                self.stop_btn.configure(state="normal")
+                self.update_btn.configure(state="normal")
+                self.status_var.set("Estado: Anunciando")
+            elif kind == "error" and not self.closing:
+                messagebox.showerror("Zeroconf", data[0])
+            elif kind == "stopped":
+                self.worker = None
+                self.start_btn.configure(state="normal")
+                self.stop_btn.configure(state="disabled")
+                self.update_btn.configure(state="disabled")
+                for key in ("name", "type"):
+                    self.entries[key].configure(state="normal")
+                self.status_var.set("Estado: Detenido")
+                self.log("Servicio detenido.")
+        if self.closing and not self.worker:
+            self.root.destroy()
+        else:
+            self.root.after(100, self._process_events)
+
+    def close(self) -> None:
+        self.closing = True
+        self.stop()  # La ventana se cierra cuando el hilo termina.
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
